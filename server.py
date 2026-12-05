@@ -354,25 +354,123 @@ def delete_pin(pin_id, expected_title, expect_board_id=None):
     return {"deleted": pin_id, "title": (live.get("title") or ""), "board_id": live.get("board_id")}
 
 
-def get_pin_analytics(pin_ids, start_date, end_date, ad_account_id=None):
-    """Organic pin performance. Batch endpoint, max 100 pins. Dates YYYY-MM-DD, max 90d window."""
-    if isinstance(pin_ids, str):
-        pin_ids = [pin_ids]
-    if len(pin_ids) > 100:
-        raise ValueError("Max 100 pin_ids per call.")
+def _pin_analytics_single(pin_id, start_date, end_date, ad_account_id=None):
+    """GET /v5/pins/{pin_id}/analytics — the single-pin endpoint.
+
+    Pinterest's access-tier table lists Pin Analytics as available in BOTH Trial
+    and Standard access, so this path can work even when the batch endpoint is
+    gated for the app.
+    """
     params = {
-        "pin_ids": ",".join(str(p) for p in pin_ids),
         "start_date": start_date,
         "end_date": end_date,
         "metric_types": "IMPRESSION,PIN_CLICK,OUTBOUND_CLICK,SAVE",
     }
     if ad_account_id:
         params["ad_account_id"] = ad_account_id
-    r = httpx.get(f"{PINTEREST_API}/pins/analytics", headers=auth_headers(),
+    r = httpx.get(f"{PINTEREST_API}/pins/{pin_id}/analytics", headers=auth_headers(),
                   params=params, timeout=30)
     r.raise_for_status()
     return r.json()
 
+
+def get_pin_analytics(pin_ids, start_date, end_date, ad_account_id=None):
+    """Organic pin performance, with an automatic endpoint fallback.
+
+    Primary : batch  GET /v5/pins/analytics          (max 100 pins, 1 call)
+    Fallback: per-pin GET /v5/pins/{pin_id}/analytics (1 call per pin)
+
+    The batch endpoint returns 401 code 3 "Your application does not have access
+    to this restricted feature" on apps where it is not enabled. That restriction
+    sits on the APP, not on the token — re-minting or re-authorising does not
+    clear it — so on a 401 we retry pin-by-pin rather than giving up.
+    """
+    if isinstance(pin_ids, str):
+        pin_ids = [pin_ids]
+    pin_ids = [str(p) for p in pin_ids]
+    if not pin_ids:
+        raise ValueError("pin_ids must not be empty.")
+    if len(pin_ids) > 100:
+        raise ValueError("Max 100 pin_ids per call.")
+
+    params = {
+        "pin_ids": ",".join(pin_ids),
+        "start_date": start_date,
+        "end_date": end_date,
+        "metric_types": "IMPRESSION,PIN_CLICK,OUTBOUND_CLICK,SAVE",
+    }
+    if ad_account_id:
+        params["ad_account_id"] = ad_account_id
+
+    r = httpx.get(f"{PINTEREST_API}/pins/analytics", headers=auth_headers(),
+                  params=params, timeout=30)
+    if r.status_code != 401:
+        r.raise_for_status()
+        return {"_endpoint": "batch /pins/analytics", "pins": r.json()}
+
+    batch_error = r.text[:300]
+    out, errors = {}, {}
+    for pid in pin_ids:
+        try:
+            out[pid] = _pin_analytics_single(pid, start_date, end_date, ad_account_id)
+        except httpx.HTTPStatusError as e:
+            errors[pid] = f"{e.response.status_code} {e.response.text[:200]}"
+        except Exception as e:                      # noqa: BLE001 - report, never crash the batch
+            errors[pid] = str(e)[:200]
+
+    if not out:
+        raise RuntimeError(
+            "BOTH pin-analytics endpoints are blocked for this app.\n"
+            f"  batch   /pins/analytics        -> 401 {batch_error}\n"
+            f"  per-pin /pins/{{id}}/analytics -> {next(iter(errors.values()), 'no response')}\n"
+            "This is an app-level restriction, not a token or scope problem: "
+            "pins:read is already granted and reconnecting will not change it. "
+            "The feature has to be enabled on the Pinterest developer app."
+        )
+    return {
+        "_endpoint": "per-pin /pins/{id}/analytics (batch returned 401)",
+        "pins": out,
+        "errors": errors or None,
+    }
+
+
+def get_account_analytics(start_date, end_date, metric_types=None,
+                          split_field=None, from_claimed_content=None):
+    """GET /v5/user_account/analytics — account-level organic totals."""
+    params = {"start_date": start_date, "end_date": end_date}
+    if metric_types:
+        params["metric_types"] = metric_types
+    if split_field:
+        params["split_field"] = split_field
+    if from_claimed_content:
+        params["from_claimed_content"] = from_claimed_content
+    r = httpx.get(f"{PINTEREST_API}/user_account/analytics", headers=auth_headers(),
+                  params=params, timeout=30)
+    r.raise_for_status()
+    return r.json()
+
+
+def get_top_pins(start_date, end_date, sort_by="IMPRESSION", num_of_pins=25,
+                 metric_types=None, from_claimed_content=None):
+    """GET /v5/user_account/analytics/top_pins — which pins actually got reach.
+
+    This is the endpoint that answers "which pins carried the impressions"
+    without needing per-pin analytics at all.
+    """
+    params = {
+        "start_date": start_date,
+        "end_date": end_date,
+        "sort_by": sort_by,
+        "num_of_pins": num_of_pins,
+    }
+    if metric_types:
+        params["metric_types"] = metric_types
+    if from_claimed_content:
+        params["from_claimed_content"] = from_claimed_content
+    r = httpx.get(f"{PINTEREST_API}/user_account/analytics/top_pins",
+                  headers=auth_headers(), params=params, timeout=30)
+    r.raise_for_status()
+    return r.json()
 
 def get_account_info():
     r = httpx.get(f"{PINTEREST_API}/user_account", headers=auth_headers(), timeout=30)
@@ -683,6 +781,8 @@ TOOLS = {
     "update_pin": {"description": "Update a pin's link/title/description/alt_text. GUARDED: expected_title must match the live pin exactly or the call is refused. NOTE: Pinterest v5 PATCH /pins is beta-gated and may return 403 - if so, pin edits must be done in the UI.", "inputSchema": {"type": "object", "properties": {"pin_id": {"type": "string"}, "expected_title": {"type": "string", "description": "Must match the live pin title exactly. Safety guard - pass \"\" for blank-titled pins and also pass expect_board_id."}, "link": {"type": "string"}, "title": {"type": "string"}, "description": {"type": "string"}, "alt_text": {"type": "string"}, "expect_board_id": {"type": "string", "description": "Optional extra guard: refuse unless the pin is on this board."}}, "required": ["pin_id", "expected_title"]}},
     "delete_pin": {"description": "PERMANENTLY delete a pin. No trash, no undo, and any ad promoting the pin dies with it. GUARDED: expected_title must match the live pin exactly. For blank-titled pins pass expected_title=\"\" AND expect_board_id.", "inputSchema": {"type": "object", "properties": {"pin_id": {"type": "string"}, "expected_title": {"type": "string", "description": "Must match the live pin title exactly, or the delete is refused."}, "expect_board_id": {"type": "string", "description": "Optional extra guard: refuse unless the pin is on this board. REQUIRED in practice for blank-titled pins."}}, "required": ["pin_id", "expected_title"]}},
     "get_pin_analytics": {"description": "ORGANIC pin performance (impressions, pin clicks, outbound clicks, saves) for up to 100 pins in one call. Dates YYYY-MM-DD, max 90-day window. This is organic reach - NOT the paid ad analytics tools.", "inputSchema": {"type": "object", "properties": {"pin_ids": {"type": "array", "items": {"type": "string"}}, "start_date": {"type": "string"}, "end_date": {"type": "string"}, "ad_account_id": {"type": "string", "description": "Optional, for business-access accounts."}}, "required": ["pin_ids", "start_date", "end_date"]}},
+    "get_account_analytics": {"description": "ORGANIC account-level analytics (impressions, saves, outbound clicks, engagement) for the whole profile over a date range. Dates YYYY-MM-DD. Optional split_field. Use when you want totals, not per-pin.", "inputSchema": {"type": "object", "properties": {"start_date": {"type": "string"}, "end_date": {"type": "string"}, "metric_types": {"type": "string"}, "split_field": {"type": "string"}, "from_claimed_content": {"type": "string"}}, "required": ["start_date", "end_date"]}},
+    "get_top_pins": {"description": "ORGANIC top-performing pins over a date range, ranked. sort_by: IMPRESSION|SAVE|PIN_CLICK|OUTBOUND_CLICK. This answers which pins actually got reach, and does NOT need per-pin analytics access.", "inputSchema": {"type": "object", "properties": {"start_date": {"type": "string"}, "end_date": {"type": "string"}, "sort_by": {"type": "string"}, "num_of_pins": {"type": "integer"}, "metric_types": {"type": "string"}, "from_claimed_content": {"type": "string"}}, "required": ["start_date", "end_date"]}},
     "get_account_info": {"description": "Get Pinterest account info and stats", "inputSchema": {"type": "object", "properties": {}}},
     "get_ad_accounts": {"description": "List all Pinterest ad accounts", "inputSchema": {"type": "object", "properties": {}}},
     "get_campaigns": {"description": "List all campaigns for an ad account", "inputSchema": {"type": "object", "properties": {"ad_account_id": {"type": "string"}}, "required": ["ad_account_id"]}},
@@ -720,6 +820,15 @@ def extract_created(resp):
     if isinstance(first, dict):
         return first.get("data", first), first.get("exceptions")
     return first, None
+
+
+def _fmt_json_block(title, data):
+    """Readable dump for organic-analytics payloads, whose shape varies by endpoint."""
+    import json as _json
+    body = _json.dumps(data, indent=2, default=str)
+    if len(body) > 12000:
+        body = body[:12000] + "\n... (truncated)"
+    return ok(f"{title}\n" + "=" * 40 + "\n" + body)
 
 
 def _fmt_analytics(title, data):
@@ -801,7 +910,21 @@ def handle_mcp(method, params):
 
             elif name == "get_pin_analytics":
                 data = get_pin_analytics(args["pin_ids"], args["start_date"], args["end_date"], args.get("ad_account_id"))
-                return ok(_fmt_analytics("Organic Pin Analytics", data))
+                return _fmt_json_block(f"Organic Pin Analytics  [via {data.get('_endpoint')}]", data)
+
+            elif name == "get_account_analytics":
+                data = get_account_analytics(args["start_date"], args["end_date"],
+                                             args.get("metric_types"), args.get("split_field"),
+                                             args.get("from_claimed_content"))
+                return _fmt_json_block("Organic Account Analytics", data)
+
+            elif name == "get_top_pins":
+                data = get_top_pins(args["start_date"], args["end_date"],
+                                    args.get("sort_by", "IMPRESSION"),
+                                    args.get("num_of_pins", 25),
+                                    args.get("metric_types"),
+                                    args.get("from_claimed_content"))
+                return _fmt_json_block("Organic Top Pins", data)
 
             elif name == "get_account_info":
                 info = get_account_info()
@@ -999,7 +1122,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/":
-            self._html(200, "<h2>"+BRAND+" Pinterest MCP (v3.2)</h2><p>Status: ok. POST /mcp for tools. Visit <a href='/login'>/login</a> to (re)authorize.</p>")
+            self._html(200, "<h2>"+BRAND+" Pinterest MCP (v3.3)</h2><p>Status: ok. POST /mcp for tools. Visit <a href='/login'>/login</a> to (re)authorize.</p>")
             return
 
         if path == "/login":
